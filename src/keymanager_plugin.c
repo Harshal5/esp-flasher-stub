@@ -154,9 +154,40 @@ int km_plugin_huk_deploy(uint8_t command, const uint8_t *data,
     return RESPONSE_SUCCESS;
 }
 
+/*
+ * km_plugin_huk_recovery: drive the HUK Generator in RECOVER mode using a
+ * previously-deployed huk_info. Verifies the host-supplied 4-byte CRC over
+ * the 384-byte huk_info before loading; rejects mismatches up front rather
+ * than letting the HW silently produce an invalid HUK.
+ *
+ * Payload: 388 bytes (huk_info[384] || crc32_le[4]).
+ * Response: status only; no streamed payload.
+ */
 int km_plugin_huk_recovery(uint8_t command, const uint8_t *data,
                            uint32_t len, struct command_response_data *resp)
 {
-    (void)command; (void)data; (void)len; (void)resp;
-    return RESPONSE_CMD_NOT_IMPLEMENTED;
+    (void)command; (void)resp;
+    if (len != STUB_KM_HUK_INFO_WIRE_SIZE) {
+        return RESPONSE_BAD_DATA_LEN;
+    }
+
+    uint32_t expected_crc = esp_rom_crc32_le(0U, data, STUB_KM_HUK_INFO_SIZE);
+    uint32_t supplied_crc = ((uint32_t)data[STUB_KM_HUK_INFO_SIZE + 0])
+                          | ((uint32_t)data[STUB_KM_HUK_INFO_SIZE + 1] << 8)
+                          | ((uint32_t)data[STUB_KM_HUK_INFO_SIZE + 2] << 16)
+                          | ((uint32_t)data[STUB_KM_HUK_INFO_SIZE + 3] << 24);
+    if (supplied_crc != expected_crc) {
+        return RESPONSE_BAD_DATA_CHECKSUM;
+    }
+
+    /* Copy huk_info into our aligned BSS buffer — the HAL writes 32-bit
+     * stores into HUK_INFO_MEM and `data` points into the SLIP RX buffer
+     * with no alignment guarantee. */
+    memcpy(s_km_state.huk_info, data, STUB_KM_HUK_INFO_SIZE);
+
+    int err = stub_target_huk_configure(STUB_HUK_MODE_RECOVER, s_km_state.huk_info);
+    if (err != 0) {
+        return RESPONSE_INVALID_COMMAND;
+    }
+    return RESPONSE_SUCCESS;
 }
