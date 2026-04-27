@@ -642,7 +642,7 @@ int km_plugin_huk_deploy(uint8_t command, const uint8_t *data,
 int km_plugin_huk_recovery(uint8_t command, const uint8_t *data,
                            uint32_t len, struct command_response_data *resp)
 {
-    (void)command; (void)resp;
+    (void)command;
     if (len != STUB_KM_HUK_INFO_WIRE_SIZE) {
         return RESPONSE_BAD_DATA_LEN;
     }
@@ -656,14 +656,17 @@ int km_plugin_huk_recovery(uint8_t command, const uint8_t *data,
         return RESPONSE_BAD_DATA_CHECKSUM;
     }
 
-    /* Copy huk_info into our aligned BSS buffer — the HAL writes 32-bit
-     * stores into HUK_INFO_MEM and `data` points into the SLIP RX buffer
-     * with no alignment guarantee. */
     memcpy(s_km_state.huk_info, data, STUB_KM_HUK_INFO_SIZE);
 
     int err = stub_target_huk_configure(STUB_HUK_MODE_RECOVER, s_km_state.huk_info);
     if (err != 0) {
         return RESPONSE_INVALID_COMMAND;
     }
+    /* Surface the post-configure HUK status (gen<<8 | risk) so the host can
+     * tell at a glance whether the recovered HUK is healthy. This succeeds
+     * even on RECOVER paths that produce a valid-but-elevated-risk HUK. */
+    uint8_t gen = 0, risk = 0;
+    stub_target_huk_get_status(&gen, &risk);
+    resp->value = ((uint32_t)gen << 8) | (uint32_t)risk;
     return RESPONSE_SUCCESS;
 }
