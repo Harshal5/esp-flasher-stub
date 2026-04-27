@@ -77,6 +77,14 @@ if(NOT TARGET_CHIP STREQUAL "esp8266" AND NOT TARGET_CHIP STREQUAL "esp32")
             ${_PA_SOURCES}
         )
 
+        # -fno-jump-tables: the plugin linker script forbids any .rodata /
+        # .data section, but GCC at -Os will emit jump tables for switches
+        # of >=4 cases (and lookup tables for some if/else chains) into
+        # .rodata. Forcing GCC to inline the comparisons avoids that
+        # without making us hand-fold every multi-case dispatch into a
+        # nested if-tree.
+        target_compile_options(${_plugin_target} PRIVATE -fno-jump-tables)
+
         target_include_directories(${_plugin_target} PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}
             ${ESP_STUB_LIB_DIR}/include
