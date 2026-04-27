@@ -658,13 +658,22 @@ int km_plugin_huk_recovery(uint8_t command, const uint8_t *data,
 
     memcpy(s_km_state.huk_info, data, STUB_KM_HUK_INFO_SIZE);
 
+    /* The C5 ROM's km_key_recover flow calls pcr_ll_km_en() before any
+     * HUK configure (see esp-rom rom/key_mgr/key_mgr.c). It clears both
+     * the KM memory and the HUK memory FORCE_PD bits and waits for the
+     * KM peripheral to report ready — without that, cross-boot HUK
+     * recovery silently produces gen=2 / risk=7 because the HUK memory
+     * isn't powered up when the ROM tries to load huk_info. The standalone
+     * huk-recovery handler doesn't go through the key-deploy path that
+     * would normally call km bringup, so we do it explicitly here. */
+    stub_target_km_bringup();
+
     int err = stub_target_huk_configure(STUB_HUK_MODE_RECOVER, s_km_state.huk_info);
     if (err != 0) {
         return RESPONSE_INVALID_COMMAND;
     }
     /* Surface the post-configure HUK status (gen<<8 | risk) so the host can
-     * tell at a glance whether the recovered HUK is healthy. This succeeds
-     * even on RECOVER paths that produce a valid-but-elevated-risk HUK. */
+     * tell at a glance whether the recovered HUK is healthy. */
     uint8_t gen = 0, risk = 0;
     stub_target_huk_get_status(&gen, &risk);
     resp->value = ((uint32_t)gen << 8) | (uint32_t)risk;
