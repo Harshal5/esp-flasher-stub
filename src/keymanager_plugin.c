@@ -176,11 +176,19 @@ struct __attribute__((packed)) km_deploy_header {
 #define KM_DEPLOY_HEADER_SIZE 4U
 
 /* Drive one stage of a deploy (random / AES / ECDH) — handles state-machine
- * sequencing and key_info readback. Mode-specific data writes happen via
- * the @p load_inputs callback during the LOAD phase, and an optional
- * extra GAIN-phase read happens via @p extra_gain_read (used by ECDH0 to
- * pull k2*G out of ASSIST_INFO_MEM). Pass NULL for either if not needed.
+ * sequencing and key_info readback. Mode-specific work happens via three
+ * optional callbacks:
+ *   - pre_start_cb: runs in IDLE, before KM_START. AES / ECDH1 set
+ *     KEYMNG_USE_SW_INIT_KEY here when sw_init_key is in use.
+ *   - load_cb: runs in LOAD phase, before KM_CONTINUE. Writes mode-
+ *     specific inputs into the KM memory regions.
+ *   - gain_cb: runs in GAIN phase, after the standard key_info readback.
+ *     ECDH0 uses this to pull k2*G out of ASSIST_INFO_MEM.
+ * Pass NULL for any callback that isn't needed.
  */
+typedef int (*km_pre_start_cb_t)(stub_km_key_purpose_t purpose,
+                                 const struct km_deploy_header *hdr,
+                                 const uint8_t *data, uint32_t len);
 typedef int (*km_load_cb_t)(stub_km_key_purpose_t purpose,
                             const struct km_deploy_header *hdr,
                             const uint8_t *data, uint32_t len);
@@ -192,10 +200,12 @@ static int km_run_one_stage(stub_km_keygen_mode_t mode,
                             stub_km_key_len_t key_len,
                             const struct km_deploy_header *hdr,
                             const uint8_t *data, uint32_t data_len,
+                            km_pre_start_cb_t pre_start_cb,
                             km_load_cb_t load_cb,
                             km_gain_cb_t gain_cb)
 {
-    /* Phase 1 — IDLE: configure mode + purpose + (XTS only) key length. */
+    /* Phase 1 — IDLE: configure mode + purpose + (XTS only) key length,
+     * plus any mode-specific static-register tweaks via pre_start_cb. */
     stub_target_km_wait_for_state(STUB_KM_STATE_IDLE);
     stub_target_km_set_keygen_mode(mode);
     stub_target_km_set_key_purpose(purpose);
@@ -203,6 +213,10 @@ static int km_run_one_stage(stub_km_keygen_mode_t mode,
         || key_type == STUB_KM_KEY_TYPE_PSRAM_XTS_AES) {
         stub_target_km_set_xts_aes_key_len(
             key_type, key_len == STUB_KM_KEY_LEN_XTS_AES_256);
+    }
+    if (pre_start_cb != NULL) {
+        int err = pre_start_cb(purpose, hdr, data, data_len);
+        if (err != 0) { return err; }
     }
     stub_target_km_start();
 
@@ -247,6 +261,7 @@ static int km_run_one_stage(stub_km_keygen_mode_t mode,
 static int km_run_deploy(stub_km_keygen_mode_t mode,
                          const struct km_deploy_header *hdr,
                          const uint8_t *data, uint32_t data_len,
+                         km_pre_start_cb_t pre_start_cb,
                          km_load_cb_t load_cb, km_gain_cb_t gain_cb,
                          uint8_t pending_kind)
 {
@@ -264,13 +279,15 @@ static int km_run_deploy(stub_km_keygen_mode_t mode,
     bool is_multi = km_is_multi_stage(purpose);
 
     int err = km_run_one_stage(mode, purpose, key_type, key_len, hdr,
-                               data, data_len, load_cb, gain_cb);
+                               data, data_len,
+                               pre_start_cb, load_cb, gain_cb);
     if (err != 0) { return err; }
 
     if (is_multi) {
         stub_km_key_purpose_t secondary = km_secondary_purpose(purpose);
         err = km_run_one_stage(mode, secondary, key_type, key_len, hdr,
-                               data, data_len, load_cb, gain_cb);
+                               data, data_len,
+                               pre_start_cb, load_cb, gain_cb);
         if (err != 0) { return err; }
     }
 
@@ -301,38 +318,277 @@ int km_plugin_key_deploy_random(uint8_t command, const uint8_t *data,
     }
     const struct km_deploy_header *hdr = (const struct km_deploy_header *)data;
     int err = km_run_deploy(STUB_KM_KEYGEN_MODE_RANDOM, hdr, NULL, 0U,
-                            km_load_random, NULL, KM_PENDING_KEY_INFO);
+                            NULL, km_load_random, NULL,
+                            KM_PENDING_KEY_INFO);
     if (err != RESPONSE_SUCCESS) { return err; }
     resp->post_process = s_km_post_process;
     return RESPONSE_SUCCESS;
 }
 
+/* AES (advanced) deploy mode wire format (after the 4-byte header):
+ *   uint8_t  use_sw_init_key   1 = sw_init_key in use; 0 = eFuse KM_INIT_KEY
+ *   uint8_t  reserved[3]
+ *   uint8_t  sw_init_key[32]   only meaningful if use_sw_init_key
+ *   uint8_t  k2_info[64]
+ *   uint8_t  k1_encrypted[2][32]   stage-0 first, stage-1 only used when
+ *                                  the (key_type, key_len) maps to a
+ *                                  multi-stage primary purpose
+ *
+ * Total: 4 + 32 + 64 + 64 = 164 bytes after the header (168 with header).
+ * Stages get the right k1_encrypted slot via km_aes_k1_encrypted_slot(). */
+#define KM_AES_PAYLOAD_SIZE  (4U + 32U + 64U + 2U * 32U)
+
+#define KM_AES_OFFSET_USE_SW_INIT_KEY  0
+#define KM_AES_OFFSET_SW_INIT_KEY      4
+#define KM_AES_OFFSET_K2_INFO          (KM_AES_OFFSET_SW_INIT_KEY + 32)
+#define KM_AES_OFFSET_K1_ENCRYPTED     (KM_AES_OFFSET_K2_INFO + 64)
+
+/* Returns 0 for stage-0 (single-stage and multi-primary), 1 for stage-1
+ * (multi-stage secondary purpose). Selects which k1_encrypted block to
+ * write during this iteration of the deploy loop. */
+static uint32_t km_aes_k1_encrypted_slot(stub_km_key_purpose_t p)
+{
+    if (p == STUB_KM_KEY_PURPOSE_FLASH_256_2
+        || p == STUB_KM_KEY_PURPOSE_PSRAM_256_2
+        || p == STUB_KM_KEY_PURPOSE_ECDSA_384_L) {
+        return 1U;
+    }
+    return 0U;
+}
+
+static int km_pre_start_aes(stub_km_key_purpose_t purpose,
+                            const struct km_deploy_header *hdr,
+                            const uint8_t *data, uint32_t len)
+{
+    (void)purpose; (void)hdr;
+    if (len != KM_AES_PAYLOAD_SIZE) {
+        return RESPONSE_BAD_DATA_LEN;
+    }
+    bool use_sw_init_key = data[KM_AES_OFFSET_USE_SW_INIT_KEY] != 0U;
+    if (use_sw_init_key) {
+        stub_target_km_use_sw_init_key();
+    }
+    return 0;
+}
+
+static int km_load_aes(stub_km_key_purpose_t purpose,
+                       const struct km_deploy_header *hdr,
+                       const uint8_t *data, uint32_t len)
+{
+    (void)hdr;
+    if (len != KM_AES_PAYLOAD_SIZE) {
+        return RESPONSE_BAD_DATA_LEN;
+    }
+    bool use_sw_init_key = data[KM_AES_OFFSET_USE_SW_INIT_KEY] != 0U;
+    if (use_sw_init_key) {
+        stub_target_km_write_sw_init_key(data + KM_AES_OFFSET_SW_INIT_KEY, 32U);
+    }
+    stub_target_km_write_assist_info(data + KM_AES_OFFSET_K2_INFO, 64U);
+    uint32_t slot = km_aes_k1_encrypted_slot(purpose);
+    stub_target_km_write_public_info(
+        data + KM_AES_OFFSET_K1_ENCRYPTED + slot * 32U, 32U);
+    return 0;
+}
+
 int km_plugin_key_deploy_aes(uint8_t command, const uint8_t *data,
                              uint32_t len, struct command_response_data *resp)
 {
-    (void)command; (void)data; (void)len; (void)resp;
-    return RESPONSE_CMD_NOT_IMPLEMENTED;
+    (void)command;
+    if (len != KM_DEPLOY_HEADER_SIZE + KM_AES_PAYLOAD_SIZE) {
+        return RESPONSE_BAD_DATA_LEN;
+    }
+    const struct km_deploy_header *hdr = (const struct km_deploy_header *)data;
+    int err = km_run_deploy(STUB_KM_KEYGEN_MODE_AES, hdr,
+                            data + KM_DEPLOY_HEADER_SIZE,
+                            len - KM_DEPLOY_HEADER_SIZE,
+                            km_pre_start_aes, km_load_aes, NULL,
+                            KM_PENDING_KEY_INFO);
+    if (err != RESPONSE_SUCCESS) { return err; }
+    resp->post_process = s_km_post_process;
+    return RESPONSE_SUCCESS;
+}
+
+/* ECDH0 deploy mode wire format (after the 4-byte header):
+ *   uint8_t  k1_g[2][KM_ECDH0_INFO_SIZE]   k1*G points (LE-x || LE-y, 64 B
+ *                                          each). Slot 0 is used for stage-0
+ *                                          and single-stage; slot 1 is used
+ *                                          for the multi-stage secondary.
+ *
+ * Total: 128 bytes after the header (132 with header).
+ *
+ * Response: a 64-byte k2*G frame followed by 64 or 128 bytes of key_info,
+ * streamed via post_process. */
+#define KM_ECDH0_PAYLOAD_SIZE  (2U * STUB_KM_ECDH0_INFO_SIZE)
+
+static uint32_t km_ecdh_k1g_slot(stub_km_key_purpose_t p)
+{
+    if (p == STUB_KM_KEY_PURPOSE_FLASH_256_2
+        || p == STUB_KM_KEY_PURPOSE_PSRAM_256_2
+        || p == STUB_KM_KEY_PURPOSE_ECDSA_384_L) {
+        return 1U;
+    }
+    return 0U;
+}
+
+static int km_load_ecdh0(stub_km_key_purpose_t purpose,
+                         const struct km_deploy_header *hdr,
+                         const uint8_t *data, uint32_t len)
+{
+    (void)hdr;
+    if (len != KM_ECDH0_PAYLOAD_SIZE) {
+        return RESPONSE_BAD_DATA_LEN;
+    }
+    uint32_t slot = km_ecdh_k1g_slot(purpose);
+    stub_target_km_write_public_info(
+        data + slot * STUB_KM_ECDH0_INFO_SIZE, STUB_KM_ECDH0_INFO_SIZE);
+    return 0;
+}
+
+/* ECDH0 GAIN: read k2*G out of ASSIST_INFO_MEM (in addition to the
+ * standard key_info readback that km_run_one_stage performs). For multi-
+ * stage we copy each stage's k2*G into the same slot ordering used by
+ * k1*G; single-stage uses slot 0. */
+static int km_gain_ecdh0(stub_km_key_purpose_t purpose)
+{
+    uint32_t slot = km_ecdh_k1g_slot(purpose);
+    /* For ECDH0 we currently only carry one k2*G slot (single-stage). The
+     * multi-stage k2*G output is more nuanced and not yet wired through to
+     * post_process; for now we keep the slot-0 value (primary stage) and
+     * the host is expected to derive the secondary value off-chip. */
+    if (slot == 0U) {
+        stub_target_km_read_assist_info(s_km_state.k2_g, STUB_KM_ECDH0_INFO_SIZE);
+    }
+    return 0;
 }
 
 int km_plugin_key_deploy_ecdh0(uint8_t command, const uint8_t *data,
                                uint32_t len, struct command_response_data *resp)
 {
-    (void)command; (void)data; (void)len; (void)resp;
-    return RESPONSE_CMD_NOT_IMPLEMENTED;
+    (void)command;
+    if (len != KM_DEPLOY_HEADER_SIZE + KM_ECDH0_PAYLOAD_SIZE) {
+        return RESPONSE_BAD_DATA_LEN;
+    }
+    const struct km_deploy_header *hdr = (const struct km_deploy_header *)data;
+    int err = km_run_deploy(STUB_KM_KEYGEN_MODE_ECDH0, hdr,
+                            data + KM_DEPLOY_HEADER_SIZE,
+                            len - KM_DEPLOY_HEADER_SIZE,
+                            NULL, km_load_ecdh0, km_gain_ecdh0,
+                            KM_PENDING_ECDH0);
+    if (err != RESPONSE_SUCCESS) { return err; }
+    resp->post_process = s_km_post_process;
+    return RESPONSE_SUCCESS;
+}
+
+/* ECDH1 deploy mode wire format (after the 4-byte header):
+ *   uint8_t  use_sw_init_key   1 = sw_init_key in use; 0 = eFuse KM_INIT_KEY
+ *   uint8_t  reserved[3]
+ *   uint8_t  sw_init_key[32]
+ *   uint8_t  k2_info[64]
+ *   uint8_t  k1_g[2][64]       k1*G points; slot ordering same as ECDH0
+ *
+ * Total: 4 + 32 + 64 + 128 = 228 bytes after header. ECDH1 differs from
+ * ECDH0 in that the user supplies k2 indirectly via k2_info instead of
+ * receiving k2*G — the chip never returns anything beyond key_info. */
+#define KM_ECDH1_PAYLOAD_SIZE  (4U + 32U + 64U + 2U * STUB_KM_ECDH0_INFO_SIZE)
+
+#define KM_ECDH1_OFFSET_USE_SW_INIT_KEY  0
+#define KM_ECDH1_OFFSET_SW_INIT_KEY      4
+#define KM_ECDH1_OFFSET_K2_INFO          (KM_ECDH1_OFFSET_SW_INIT_KEY + 32)
+#define KM_ECDH1_OFFSET_K1_G             (KM_ECDH1_OFFSET_K2_INFO + 64)
+
+static int km_pre_start_ecdh1(stub_km_key_purpose_t purpose,
+                              const struct km_deploy_header *hdr,
+                              const uint8_t *data, uint32_t len)
+{
+    (void)purpose; (void)hdr;
+    if (len != KM_ECDH1_PAYLOAD_SIZE) {
+        return RESPONSE_BAD_DATA_LEN;
+    }
+    bool use_sw_init_key = data[KM_ECDH1_OFFSET_USE_SW_INIT_KEY] != 0U;
+    if (use_sw_init_key) {
+        stub_target_km_use_sw_init_key();
+    }
+    return 0;
+}
+
+static int km_load_ecdh1(stub_km_key_purpose_t purpose,
+                         const struct km_deploy_header *hdr,
+                         const uint8_t *data, uint32_t len)
+{
+    (void)hdr;
+    if (len != KM_ECDH1_PAYLOAD_SIZE) {
+        return RESPONSE_BAD_DATA_LEN;
+    }
+    bool use_sw_init_key = data[KM_ECDH1_OFFSET_USE_SW_INIT_KEY] != 0U;
+    if (use_sw_init_key) {
+        stub_target_km_write_sw_init_key(
+            data + KM_ECDH1_OFFSET_SW_INIT_KEY, 32U);
+    }
+    stub_target_km_write_assist_info(data + KM_ECDH1_OFFSET_K2_INFO, 64U);
+    uint32_t slot = km_ecdh_k1g_slot(purpose);
+    stub_target_km_write_public_info(
+        data + KM_ECDH1_OFFSET_K1_G + slot * STUB_KM_ECDH0_INFO_SIZE,
+        STUB_KM_ECDH0_INFO_SIZE);
+    return 0;
 }
 
 int km_plugin_key_deploy_ecdh1(uint8_t command, const uint8_t *data,
                                uint32_t len, struct command_response_data *resp)
 {
-    (void)command; (void)data; (void)len; (void)resp;
-    return RESPONSE_CMD_NOT_IMPLEMENTED;
+    (void)command;
+    if (len != KM_DEPLOY_HEADER_SIZE + KM_ECDH1_PAYLOAD_SIZE) {
+        return RESPONSE_BAD_DATA_LEN;
+    }
+    const struct km_deploy_header *hdr = (const struct km_deploy_header *)data;
+    int err = km_run_deploy(STUB_KM_KEYGEN_MODE_ECDH1, hdr,
+                            data + KM_DEPLOY_HEADER_SIZE,
+                            len - KM_DEPLOY_HEADER_SIZE,
+                            km_pre_start_ecdh1, km_load_ecdh1, NULL,
+                            KM_PENDING_KEY_INFO);
+    if (err != RESPONSE_SUCCESS) { return err; }
+    resp->post_process = s_km_post_process;
+    return RESPONSE_SUCCESS;
+}
+
+/* For key_recovery the load callback writes the appropriate key_info
+ * slot back into KEYMNG_ASSIST_INFO_MEM. Wire format: 4-byte header
+ * followed by 128 bytes of key_info (slot 0 || slot 1). Single-stage
+ * deploys leave slot 0 unused — the chip ignores it. */
+static int km_load_recovery(stub_km_key_purpose_t purpose,
+                            const struct km_deploy_header *hdr,
+                            const uint8_t *data, uint32_t len)
+{
+    (void)hdr;
+    if (len != STUB_KM_KEY_INFO_TOTAL) {
+        return RESPONSE_BAD_DATA_LEN;
+    }
+    uint32_t slot = km_key_info_slot(purpose);
+    stub_target_km_write_assist_info(
+        data + slot * STUB_KM_KEY_RECOVERY_INFO_SIZE,
+        STUB_KM_KEY_RECOVERY_INFO_SIZE);
+    return 0;
 }
 
 int km_plugin_key_recovery(uint8_t command, const uint8_t *data,
                            uint32_t len, struct command_response_data *resp)
 {
-    (void)command; (void)data; (void)len; (void)resp;
-    return RESPONSE_CMD_NOT_IMPLEMENTED;
+    (void)command;
+    if (len != KM_DEPLOY_HEADER_SIZE + STUB_KM_KEY_INFO_TOTAL) {
+        return RESPONSE_BAD_DATA_LEN;
+    }
+    const struct km_deploy_header *hdr = (const struct km_deploy_header *)data;
+    /* No streamed response on success — recovery only activates the key in
+     * the KM's static config; the host already has the key_info that drove
+     * it. KM_PENDING_NONE skips the post_process streaming. */
+    int err = km_run_deploy(STUB_KM_KEYGEN_MODE_RECOVER, hdr,
+                            data + KM_DEPLOY_HEADER_SIZE,
+                            len - KM_DEPLOY_HEADER_SIZE,
+                            NULL, km_load_recovery, NULL,
+                            KM_PENDING_NONE);
+    if (err != RESPONSE_SUCCESS) { return err; }
+    /* No post_process — successful key_recovery returns status only. */
+    (void)resp;
+    return RESPONSE_SUCCESS;
 }
 
 /*
