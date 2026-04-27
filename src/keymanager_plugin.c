@@ -45,10 +45,12 @@ extern uint32_t esp_rom_crc32_le(uint32_t crc, const uint8_t *buf, uint32_t len)
  * by the plugin linker script — it pulls in initialized data the host
  * doesn't upload).
  *
- * The HUK info buffer is 388 bytes (384 huk_info + 4 CRC32) — large enough
- * to also serve as a host-supplied input buffer for huk_recovery in a
- * later commit. Aligned to 4 bytes because the KM memory blocks accept
- * only 32-bit stores.
+ * The HUK info buffer is 664 bytes (660 huk_info + 4 CRC32). The 660 size
+ * matches IDF's HUK_INFO_LEN — the HUK Generator's MMIO `HUK_INFO_MEM`
+ * window is only 384 bytes, but `esp_rom_km_huk_conf` reads/writes the
+ * full 660 bytes. Sizing this any smaller silently corrupts neighboring
+ * BSS on deploy and feeds truncated input on recovery. Aligned to 4
+ * bytes because the KM memory blocks accept only 32-bit stores.
  */
 #define STUB_KM_HUK_INFO_WIRE_SIZE  (STUB_KM_HUK_INFO_SIZE + sizeof(uint32_t))
 
@@ -593,8 +595,8 @@ int km_plugin_key_recovery(uint8_t command, const uint8_t *data,
 
 /*
  * km_plugin_huk_deploy: drive the HUK Generator in GENERATE mode and
- * stream back a 388-byte `esp_key_mgr_huk_info_t` (384 huk_info + 4
- * little-endian CRC32 over those 384 bytes). Idempotent within one stub
+ * stream back a 664-byte `esp_key_mgr_huk_info_t` (660 huk_info + 4
+ * little-endian CRC32 over those 660 bytes). Idempotent within one stub
  * session — the chip will simply re-run the GENERATE flow on each call,
  * producing fresh huk_info bytes. Burning HUK_GEN_STATE in eFuse so the
  * HUK_RECOVERY mode latches is the host's responsibility (espefuse).
@@ -609,6 +611,14 @@ int km_plugin_huk_deploy(uint8_t command, const uint8_t *data,
         return RESPONSE_BAD_DATA_LEN;
     }
 
+    /* Bring up KM peripheral first — same as huk-recovery / key-deploy. The
+     * HUK Generator has its own power-up that succeeds without this, but
+     * leaves the KM peripheral unclocked / unreset, which then breaks
+     * subsequent operations on the same chip session that rely on KM seeing
+     * the HUK (and the cross-boot RECOVER case where the KM-side state
+     * carries over). Mirrors IDF's esp_security_init priority-103 flow. */
+    stub_target_km_bringup();
+
     int err = stub_target_huk_configure(STUB_HUK_MODE_GENERATE, s_km_state.huk_info);
     if (err != 0) {
         return RESPONSE_INVALID_COMMAND;  /* Generic failure; the host's
@@ -617,7 +627,7 @@ int km_plugin_huk_deploy(uint8_t command, const uint8_t *data,
                                            * writable on this part. */
     }
 
-    /* Append CRC32 in little-endian over the 384-byte huk_info — the same
+    /* Append CRC32 in little-endian over the 660-byte huk_info — the same
      * layout `struct esp_key_mgr_huk_info_t` uses on flash. */
     uint32_t crc = esp_rom_crc32_le(0U, s_km_state.huk_info, STUB_KM_HUK_INFO_SIZE);
     s_km_state.huk_info[STUB_KM_HUK_INFO_SIZE + 0] = (uint8_t)(crc & 0xFFU);
@@ -633,10 +643,10 @@ int km_plugin_huk_deploy(uint8_t command, const uint8_t *data,
 /*
  * km_plugin_huk_recovery: drive the HUK Generator in RECOVER mode using a
  * previously-deployed huk_info. Verifies the host-supplied 4-byte CRC over
- * the 384-byte huk_info before loading; rejects mismatches up front rather
+ * the 660-byte huk_info before loading; rejects mismatches up front rather
  * than letting the HW silently produce an invalid HUK.
  *
- * Payload: 388 bytes (huk_info[384] || crc32_le[4]).
+ * Payload: 664 bytes (huk_info[660] || crc32_le[4]).
  * Response: status only; no streamed payload.
  */
 int km_plugin_huk_recovery(uint8_t command, const uint8_t *data,
